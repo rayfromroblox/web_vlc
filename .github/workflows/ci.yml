@@ -25,10 +25,9 @@ jobs:
       - run: npm run lint
       - run: npm test
 
-      - name: Test a 1,000-item library in Windows Edge
+      - name: Test a 1,000-item library in Windows Chrome
         if: runner.os == 'Windows'
-        shell: pwsh
-        run: ./scripts/windows-browser-smoke.ps1
+        run: node ./scripts/windows-browser-smoke.js
 
       - name: Verify the npm package contents
         if: runner.os == 'Linux'
