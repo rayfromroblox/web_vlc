@@ -124,6 +124,12 @@ const state = {
   browserPath: null
 };
 
+let mediabunnyLoadPromise = null;
+
+let mediaInfoRequest = 0;
+
+const mediabunnyThumbnailJobs = new Map();
+
 const dom = {
   body: document.body,
   searchInput: document.getElementById('searchInput'),
@@ -183,6 +189,10 @@ const dom = {
   queueCloseBtn: document.getElementById('queueCloseBtn'),
   contextMenu: document.getElementById('contextMenu'),
   editDialog: document.getElementById('editDialog'),
+  mediaInfoDialog: document.getElementById('mediaInfoDialog'),
+  mediaInfoHeading: document.getElementById('mediaInfoHeading'),
+  mediaInfoStatus: document.getElementById('mediaInfoStatus'),
+  mediaInfoList: document.getElementById('mediaInfoList'),
   editForm: document.getElementById('editForm'),
   editFilename: document.getElementById('editFilename'),
   editExtension: document.getElementById('editExtension'),
@@ -494,7 +504,7 @@ function placeholderMarkup(item) {
 function thumbnailMarkup(item) {
   if (!item.thumbnailUrl) return placeholderMarkup(item);
 
-  return `<span class="thumb-frame">${placeholderMarkup(item)}<img class="media-thumb" data-media-thumb src="${escapeHtml(item.thumbnailUrl)}" alt="" loading="lazy" decoding="async"></span>`;
+  return `<span class="thumb-frame">${placeholderMarkup(item)}<img class="media-thumb" data-media-thumb data-media-id="${escapeHtml(item.id)}" src="${escapeHtml(item.thumbnailUrl)}" alt="" loading="lazy" decoding="async"></span>`;
 }
 
 function tagMarkup(tags, limit = 3) {
@@ -746,8 +756,8 @@ function renderSettings() {
     : '<p class="folder-empty">No folders yet. Add the folder where your videos and audio live.</p>';
 
   dom.ffmpegStatus.textContent = state.library.ffmpegAvailable
-    ? 'Video thumbnails and format conversion are enabled.'
-    : 'FFmpeg was not detected — video thumbnails and playback conversion are unavailable. Install FFmpeg from ffmpeg.org and restart web_vlc to enable them.';
+    ? 'Mediabunny reads media details and makes browser-supported thumbnails. FFmpeg adds fallback thumbnails and playback conversion.'
+    : 'Mediabunny reads media details and can make thumbnails when this browser supports the codec. Install FFmpeg for fallback thumbnails and playback conversion.';
   dom.ffmpegStatus.classList.toggle('warn', !state.library.ffmpegAvailable);
 }
 
@@ -764,6 +774,209 @@ function setFolderBusy(busy) {
     button.disabled = busy;
     button.classList.toggle('is-loading', busy);
   });
+}
+
+/* ---------- Mediabunny ---------- */
+
+function loadMediabunny() {
+  if (window.Mediabunny) return Promise.resolve(window.Mediabunny);
+
+  if (mediabunnyLoadPromise) return mediabunnyLoadPromise;
+
+  mediabunnyLoadPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = '/vendor/mediabunny.min.cjs';
+    script.async = true;
+
+    script.onload = () => {
+      if (window.Mediabunny) {
+        resolve(window.Mediabunny);
+      } else {
+        mediabunnyLoadPromise = null;
+        reject(new Error('Mediabunny did not initialize'));
+      }
+    };
+
+    script.onerror = () => {
+      mediabunnyLoadPromise = null;
+      reject(new Error('Mediabunny could not be loaded'));
+    };
+
+    document.head.append(script);
+  });
+
+  return mediabunnyLoadPromise;
+}
+
+function createMediabunnyInput(item, mediabunny) {
+  const source = item.drop
+    ? new mediabunny.BlobSource(item.file)
+    : new mediabunny.UrlSource(item.url);
+
+  return new mediabunny.Input({ source, formats: mediabunny.ALL_FORMATS });
+}
+
+function formatMediaCodec(codec) {
+  return codec ? String(codec).toUpperCase() : 'Unknown codec';
+}
+
+async function mediabunnyTrackDetails(track, kind, index) {
+  const codec = formatMediaCodec(await track.getCodec());
+  const decodable = await track.canDecode().catch(() => false);
+  const details = [codec, `WebCodecs ${decodable ? 'available' : 'unavailable'}`];
+
+  if (kind === 'Video') {
+    const [width, height] = await Promise.all([track.getDisplayWidth(), track.getDisplayHeight()]);
+    details.splice(1, 0, `${width} × ${height}`);
+  } else {
+    const [channels, sampleRate] = await Promise.all([track.getNumberOfChannels(), track.getSampleRate()]);
+    const channelLabel = channels === 1 ? '1 channel' : `${channels} channels`;
+    details.splice(1, 0, `${channelLabel} · ${Math.round(sampleRate / 100) / 10} kHz`);
+  }
+
+  return [`${kind} track ${index + 1}`, details.join(' · ')];
+}
+
+async function readMediabunnyInfo(item) {
+  const mediabunny = await loadMediabunny();
+  const input = createMediabunnyInput(item, mediabunny);
+
+  try {
+    const [mimeType, tags, videoTracks, audioTracks, tracks, metadataDuration] = await Promise.all([
+      input.getMimeType(),
+      input.getMetadataTags(),
+      input.getVideoTracks(),
+      input.getAudioTracks(),
+      input.getTracks(),
+      input.getDurationFromMetadata()
+    ]);
+
+    const duration = Number.isFinite(metadataDuration)
+      ? metadataDuration
+      : await input.computeDuration().catch(() => null);
+
+    const entries = [
+      ['File name', item.filename],
+      ['Container', mimeType || item.extension.toUpperCase()],
+      ['Duration', Number.isFinite(duration) ? formatTime(duration) : 'Unknown'],
+      ['File size', formatBytes(item.size)],
+      ['Tracks', String(tracks.length)]
+    ];
+
+    for (const key of ['title', 'artist', 'album']) {
+      const value = tags?.[key];
+
+      if (value?.constructor === String && value.trim()) {
+        entries.push([key[0].toUpperCase() + key.slice(1), value.trim()]);
+      }
+    }
+
+    for (const [index, track] of videoTracks.entries()) {
+      entries.push(await mediabunnyTrackDetails(track, 'Video', index));
+    }
+
+    for (const [index, track] of audioTracks.entries()) {
+      entries.push(await mediabunnyTrackDetails(track, 'Audio', index));
+    }
+
+    return entries;
+  } finally {
+    input.dispose();
+  }
+}
+
+async function openMediaInfo(id) {
+  const item = findMedia(id);
+
+  if (!item) return;
+  const request = ++mediaInfoRequest;
+  dom.mediaInfoHeading.textContent = item.filename;
+  dom.mediaInfoStatus.textContent = 'Reading media details…';
+  dom.mediaInfoList.replaceChildren();
+  dom.mediaInfoList.hidden = true;
+  dom.mediaInfoDialog.showModal();
+
+  try {
+    const entries = await readMediabunnyInfo(item);
+
+    if (request !== mediaInfoRequest || !dom.mediaInfoDialog.open) return;
+
+    for (const [label, value] of entries) {
+      const row = document.createElement('div');
+      const term = document.createElement('dt');
+      const description = document.createElement('dd');
+      term.textContent = label;
+      description.textContent = value;
+      row.append(term, description);
+      dom.mediaInfoList.append(row);
+    }
+
+    dom.mediaInfoList.hidden = entries.length === 0;
+    dom.mediaInfoStatus.textContent = entries.length ? 'Read from this local media file.' : 'No readable media details were found.';
+  } catch {
+    if (request !== mediaInfoRequest || !dom.mediaInfoDialog.open) return;
+    dom.mediaInfoStatus.textContent = 'Mediabunny could not read details from this file. Check that it is available and uses a supported format.';
+  }
+}
+
+async function canvasAsJpeg(canvas) {
+  if ('convertToBlob' in canvas) {
+    return canvas.convertToBlob({ type: 'image/jpeg', quality: 0.8 });
+  }
+
+  return new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', 0.8));
+}
+
+function generateMediabunnyThumbnail(item) {
+  if (!item?.serverId || !item.thumbnailUrl || !item.available) return Promise.resolve(null);
+
+  const key = `${item.serverId}:${item.modifiedAt || ''}`;
+  const existingJob = mediabunnyThumbnailJobs.get(key);
+
+  if (existingJob) return existingJob;
+
+  const job = (async () => {
+    const mediabunny = await loadMediabunny();
+    const input = createMediabunnyInput(item, mediabunny);
+    let thumbnail;
+
+    try {
+      const track = await input.getPrimaryVideoTrack();
+
+      if (!track || !(await track.canDecode())) return null;
+
+      const [start, duration] = await Promise.all([
+        track.getFirstTimestamp(),
+        track.getDurationFromMetadata()
+      ]);
+
+      const timestamp = start + (Number.isFinite(duration) && duration > 0 ? Math.min(1, duration / 2) : 0);
+      const result = await new mediabunny.CanvasSink(track, { width: 640, poolSize: 1 }).getCanvas(timestamp);
+      thumbnail = await canvasAsJpeg(result.canvas);
+    } finally {
+      input.dispose();
+    }
+
+    if (!thumbnail || thumbnail.size > 512 * 1024) return null;
+
+    const response = await fetch(`/thumbnail/${item.serverId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: thumbnail
+    });
+
+    if (!response.ok) return null;
+
+    const url = new URL(item.thumbnailUrl, window.location.href);
+    url.searchParams.set('generated', String(Date.now()));
+    item.thumbnailUrl = `${url.pathname}${url.search}`;
+
+    return item.thumbnailUrl;
+  })().catch(() => null);
+
+  mediabunnyThumbnailJobs.set(key, job);
+
+  return job;
 }
 
 /* ---------- Server communication ---------- */
@@ -1867,8 +2080,38 @@ dom.contextMenu.addEventListener('click', (event) => {
 
   if (action === 'native') openInDesktop(id);
 
+  if (action === 'media-info') openMediaInfo(id);
+
   if (action === 'delete') openDeleteDialog(id);
 });
+
+document.addEventListener('error', (event) => {
+  const image = event.target;
+
+  if (!(image instanceof HTMLImageElement) || !image.matches('[data-media-thumb]')) return;
+
+  if (image.dataset.mediabunnyAttempted) {
+    image.hidden = true;
+
+    return;
+  }
+
+  image.dataset.mediabunnyAttempted = 'true';
+  const item = findMedia(image.dataset.mediaId);
+
+  if (!item || item.drop) {
+    image.hidden = true;
+
+    return;
+  }
+
+  generateMediabunnyThumbnail(item).then((url) => {
+    if (!image.isConnected) return;
+
+    if (url) image.src = url;
+    else image.hidden = true;
+  });
+}, true);
 
 document.addEventListener('pointerdown', (event) => {
   if (dom.contextMenu.hidden) return;

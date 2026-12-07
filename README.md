@@ -20,6 +20,8 @@ Click something to play it. You get the usual player controls: seek, volume, spe
 
 includes: search, tags, favorites and sorting when the library gets big. Settings stores your theme, accent color, density, reduced motion, skip step and default speed. You can drag a video onto the window to play it without adding it, and unplugged drives show their files as offline until they're back.
 
+Open a file's menu and choose **Media information** to see its container, duration, tracks, codecs and dimensions. Mediabunny reads that metadata and creates cached thumbnails in the browser when it supports the file's codec.
+
 ## Options
 
 ```
@@ -31,9 +33,11 @@ web-vlc [folder ...] [options]
   -h, --help          Show help
 ```
 
-## FFmpeg
+## Media support
 
-Video thumbnails and conversion for codecs the browser can't play need [FFmpeg](https://ffmpeg.org) on your PATH. Without it, videos get a plain placeholder tile. 
+Mediabunny is installed with web_vlc and served locally; the browser reads only the media data it needs for track details and thumbnails. Thumbnail extraction depends on the browser's WebCodecs support for the file's codec.
+
+[FFmpeg](https://ffmpeg.org) on your PATH adds fallback thumbnails and converts videos the browser can't play. Without it, unsupported videos show a placeholder and cannot be converted for playback; supported files still play and can get thumbnails.
 
 ## Where your data lives
 

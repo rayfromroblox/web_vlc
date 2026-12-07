@@ -245,6 +245,7 @@
     <button type="button" role="menuitem" data-menu-action="play"><svg><use href="#i-play"/></svg> Play now</button>
     <button type="button" role="menuitem" data-menu-action="favorite"><svg><use href="#i-star"/></svg> <span>Add to favorites</span></button>
     <button type="button" role="menuitem" data-menu-action="edit"><svg><use href="#i-edit"/></svg> Edit details</button>
+    <button type="button" role="menuitem" data-menu-action="media-info"><svg><use href="#i-info"/></svg> Media information</button>
     <button type="button" role="menuitem" data-menu-action="native"><svg><use href="#i-external"/></svg> Open in desktop player</button>
     <div class="menu-separator"></div>
     <button class="danger-item" type="button" role="menuitem" data-menu-action="delete"><svg><use href="#i-trash"/></svg> Delete from disk</button>
@@ -269,6 +270,15 @@
         <button class="button button-primary" id="saveEditBtn" type="submit"><svg><use href="#i-check"/></svg> Save</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog class="modal media-info-modal" id="mediaInfoDialog" aria-labelledby="mediaInfoHeading">
+    <div class="modal-heading">
+      <h2 id="mediaInfoHeading">Media information</h2>
+      <button class="icon-button" type="button" data-dialog-close="mediaInfoDialog" aria-label="Close media information"><svg><use href="#i-close"/></svg></button>
+    </div>
+    <p class="media-info-status" id="mediaInfoStatus" role="status" aria-live="polite">Choose a media file to inspect.</p>
+    <dl class="media-info-list" id="mediaInfoList" hidden></dl>
   </dialog>
 
   <dialog class="modal confirm-modal" id="confirmDialog">

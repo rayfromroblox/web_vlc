@@ -41,7 +41,8 @@
     "music"
   ],
   "dependencies": {
-    "express": "^5.2.1"
+    "express": "^5.2.1",
+    "mediabunny": "^1.66.5"
   },
   "devDependencies": {
     "@oxlint/plugins": "1.88.0",

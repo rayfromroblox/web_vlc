@@ -6,6 +6,8 @@ const http = require('http');
 
 const path = require('path');
 
+const crypto = require('crypto');
+
 const { execFile, execFileSync, spawn } = require('child_process');
 
 const db = require('./db');
@@ -26,6 +28,8 @@ const {
 const app = express();
 
 const ffmpegCommand = process.env.WEBVLC_FFMPEG_PATH || 'ffmpeg';
+
+const mediabunnyBundlePath = path.join(path.dirname(require.resolve('mediabunny')), 'mediabunny.min.cjs');
 
 fs.mkdirSync(THUMBNAILS_DIR, { recursive: true });
 
@@ -51,6 +55,12 @@ try {
 app.disable('x-powered-by');
 
 app.use(express.json({ limit: '32kb' }));
+
+app.get('/vendor/mediabunny.min.cjs', (req, res) => {
+  res.type('application/javascript');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.sendFile(mediabunnyBundlePath);
+});
 
 app.use(express.static(PUBLIC_DIR, {
   etag: true,
@@ -380,6 +390,79 @@ app.get('/video/:id', (req, res) => {
   stream.pipe(res);
 });
 
+function isJpegThumbnail(jpeg) {
+  if (!Buffer.isBuffer(jpeg) || jpeg.length < 8 || jpeg[0] !== 0xff || jpeg[1] !== 0xd8 || jpeg[jpeg.length - 2] !== 0xff || jpeg[jpeg.length - 1] !== 0xd9) {
+    return false;
+  }
+
+  const startOfScan = jpeg.indexOf(Buffer.from([0xff, 0xda]));
+
+  if (startOfScan < 0) return false;
+
+  return [0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf]
+    .some((marker) => {
+      const startOfFrame = jpeg.indexOf(Buffer.from([0xff, marker]));
+
+      return startOfFrame > 1 && startOfFrame < startOfScan;
+    });
+}
+
+async function saveBrowserThumbnail(id, jpeg) {
+  if (!Number.isInteger(id)) return { status: 400, body: { error: 'Invalid media ID' } };
+
+  const video = db.getVideoById(id);
+
+  if (!video || !library.isInsideLibrary(video.full_path)) return { status: 404, body: { error: 'Media not found' } };
+
+  const extension = path.extname(video.filename).toLowerCase();
+
+  if (!VIDEO_EXTENSIONS.has(extension)) return { status: 404, body: { error: 'Video thumbnail not found' } };
+
+  let stat;
+
+  try {
+    stat = fs.statSync(video.full_path);
+  } catch {
+    return { status: 404, body: { error: 'Media file is offline' } };
+  }
+
+  if (!stat.isFile()) return { status: 404, body: { error: 'Media file is offline' } };
+
+  if (Buffer.isBuffer(jpeg) && jpeg.length > 512 * 1024) return { status: 413, body: { error: 'Thumbnail is too large' } };
+
+  if (!isJpegThumbnail(jpeg)) {
+    return { status: 400, body: { error: 'A JPEG thumbnail is required' } };
+  }
+
+  const outputPath = thumbnailPathFor(video.full_path);
+
+  if (fs.existsSync(outputPath)) return { status: 200, body: { success: true, cached: true } };
+
+  const temporaryPath = `${outputPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+
+  try {
+    await fs.promises.writeFile(temporaryPath, jpeg, { flag: 'wx' });
+    await fs.promises.rename(temporaryPath, outputPath);
+
+    return { status: 201, body: { success: true } };
+  } catch (error) {
+    try { await fs.promises.unlink(temporaryPath); } catch { /* no partial thumbnail */ }
+
+    if (fs.existsSync(outputPath)) return { status: 200, body: { success: true, cached: true } };
+
+    console.error('[thumbnail] Browser thumbnail save failed:', error.message);
+
+    return { status: 500, body: { error: 'Failed to save thumbnail' } };
+  }
+}
+
+app.post('/thumbnail/:id', express.raw({ type: 'image/jpeg', limit: '512kb' }), async (req, res) => {
+  const id = Number.parseInt(req.params.id, 10);
+  const result = await saveBrowserThumbnail(id, req.body);
+
+  res.status(result.status).json(result.body);
+});
+
 app.get('/thumbnail/:id', (req, res) => {
   const id = Number.parseInt(req.params.id, 10);
 
@@ -557,6 +640,11 @@ app.post('/open/:id', (req, res) => {
 
 app.use((error, req, res, next) => {
   if (res.headersSent) return next(error);
+
+  if (req.path.startsWith('/thumbnail/') && error.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Thumbnail is too large' });
+  }
+
   console.error('[server]', error);
   res.status(500).json({ error: 'Unexpected server error' });
 });
@@ -638,7 +726,7 @@ async function startServer({ port = PORT, openBrowser = process.env.WEBVLC_OPEN_
   console.log(`  Media folders       → ${folderSummary()}`);
   console.log(`  Library             → ${scan.found} item(s) in ${connected.length} folder(s)`);
   console.log(`  Library data        → ${DATA_DIR}`);
-  console.log(`  Video thumbnails    → ${ffmpegAvailable ? 'enabled' : 'install FFmpeg to enable'}\n`);
+  console.log(`  Video thumbnails    → Mediabunny in supported browsers${ffmpegAvailable ? ' · FFmpeg fallback enabled' : ''}\n`);
 
   if (openBrowser) openDesktopFile(address, () => {});
 
@@ -663,4 +751,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { app, startServer };
+module.exports = { app, saveBrowserThumbnail, startServer };
